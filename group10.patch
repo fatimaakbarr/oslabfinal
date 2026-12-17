@@ -1,0 +1,1053 @@
+diff -ruN a/arch/x86/entry/syscalls/syscall_64.tbl b/arch/x86/entry/syscalls/syscall_64.tbl
+--- a/arch/x86/entry/syscalls/syscall_64.tbl	2026-12-16 23:58:16.203845858 +0500
++++ b/arch/x86/entry/syscalls/syscall_64.tbl	2026-12-16 23:58:16.204946549 +0500
+@@ -398,6 +398,10 @@
+ 471	common	rseq_slice_yield	sys_rseq_slice_yield
+ 472	common	fchroot			sys_fchroot
+ 
++473	64	group10_self		sys_group10_self
++474	64	group10_settings		sys_group10_settings
++475	64	group10_process		sys_group10_process
++
+ #
+ # Due to a historical design error, certain syscalls are numbered differently
+ # in x32 as compared to native x86_64.  These syscalls have numbers 512-547.
+diff -ruN a/include/linux/group10_settings.h b/include/linux/group10_settings.h
+--- a/include/linux/group10_settings.h	1970-01-01 05:00:00.000000000 +0500
++++ b/include/linux/group10_settings.h	2026-12-16 23:58:16.205357835 +0500
+@@ -0,0 +1,16 @@
++#ifndef FATIMA_GROUP_H
++#define FATIMA_GROUP_H
++
++#define GROUP_NUMBER 10
++#define GROUP_NUMBER_TEXT "10"
++#define GROUP_OS_NAME "fatima"
++#define GROUP_ROLL_NUMBERS "242717, 242753, 242784"
++
++#define GROUP_RR_MS (((GROUP_NUMBER % 4) + 1) * 50)
++#define GROUP_MEMORY_MIB (64 + 8 * (GROUP_NUMBER % 5))
++#define GROUP_DEVICE_CAPACITY (((GROUP_NUMBER % 4) + 1) * 1024)
++#define GROUP_DEVICE_NAME "group" GROUP_NUMBER_TEXT
++#define GROUP_SCHED_PROC "schedinfo_g" GROUP_NUMBER_TEXT
++#define GROUP_MEMORY_PROC "memstat_g" GROUP_NUMBER_TEXT
++
++#endif
+diff -ruN a/include/linux/sched/rt.h b/include/linux/sched/rt.h
+--- a/include/linux/sched/rt.h	2026-12-16 23:58:16.203125585 +0500
++++ b/include/linux/sched/rt.h	2026-12-16 23:58:16.203378403 +0500
+@@ -81,6 +81,7 @@
+  * default timeslice is 100 msecs (used only for SCHED_RR tasks).
+  * Timeslices get refilled after they expire.
+  */
+-#define RR_TIMESLICE		(100 * HZ / 1000)
++#include <linux/group10_settings.h>
++#define RR_TIMESLICE (GROUP_RR_MS * HZ / 1000)
+ 
+ #endif /* _LINUX_SCHED_RT_H */
+diff -ruN a/include/linux/syscalls.h b/include/linux/syscalls.h
+--- a/include/linux/syscalls.h	2026-12-16 23:58:16.202552024 +0500
++++ b/include/linux/syscalls.h	2026-12-16 23:58:16.202846104 +0500
+@@ -1227,6 +1227,13 @@
+  * Not a real system call, but a placeholder for syscalls which are
+  * not implemented -- see kernel/sys_ni.c
+  */
++struct group_process_info;
++struct group_settings;
++asmlinkage long sys_group10_self(struct group_process_info __user *result);
++asmlinkage long sys_group10_settings(struct group_settings __user *result);
++asmlinkage long sys_group10_process(pid_t nr,
++				    struct group_process_info __user *result);
++
+ asmlinkage long sys_ni_syscall(void);
+ 
+ #endif /* CONFIG_ARCH_HAS_SYSCALL_WRAPPER */
+diff -ruN a/include/uapi/linux/group10.h b/include/uapi/linux/group10.h
+--- a/include/uapi/linux/group10.h	1970-01-01 05:00:00.000000000 +0500
++++ b/include/uapi/linux/group10.h	2026-12-16 23:58:16.205865187 +0500
+@@ -0,0 +1,22 @@
++#ifndef FATIMA_GROUP_SYSCALLS_H
++#define FATIMA_GROUP_SYSCALLS_H
++
++#include <linux/types.h>
++
++struct group_process_info {
++	__s32 pid;
++	__s32 tgid;
++	__s32 nice;
++	__u32 policy;
++	char name[16];
++};
++
++struct group_settings {
++	__u32 number;
++	__u32 rr_milliseconds;
++	__u32 memory_mib;
++	__u32 buffer_bytes;
++	char os_name[32];
++};
++
++#endif
+diff -ruN a/init/main.c b/init/main.c
+--- a/init/main.c	2026-12-16 23:58:16.201446249 +0500
++++ b/init/main.c	2026-12-16 23:58:16.201724286 +0500
+@@ -26,6 +26,7 @@
+ #include <linux/delay.h>
+ #include <linux/ioport.h>
+ #include <linux/init.h>
++#include <linux/group10_settings.h>
+ #include <linux/initrd.h>
+ #include <linux/memblock.h>
+ #include <linux/acpi.h>
+@@ -1019,6 +1020,8 @@
+ 	boot_cpu_init();
+ 	page_address_init();
+ 	pr_notice("%s", linux_banner);
++	printk(KERN_NOTICE "OSLab: %s | Group %d | Roll numbers: %s\n",
++	       GROUP_OS_NAME, GROUP_NUMBER, GROUP_ROLL_NUMBERS);
+ 	setup_arch(&command_line);
+ 	mm_core_init_early();
+ 	/* Static keys and static calls are needed by LSMs */
+diff -ruN a/kernel/group10_syscalls.c b/kernel/group10_syscalls.c
+--- a/kernel/group10_syscalls.c	1970-01-01 05:00:00.000000000 +0500
++++ b/kernel/group10_syscalls.c	2026-12-16 23:58:16.205182454 +0500
+@@ -0,0 +1,61 @@
++#include <linux/ptrace.h>
++#include <linux/sched.h>
++#include <linux/sched/task.h>
++#include <linux/syscalls.h>
++#include <linux/uaccess.h>
++#include <uapi/linux/group10.h>
++
++#include <linux/group10_settings.h>
++
++static long copy_process_info(struct task_struct *task,
++			      struct group_process_info __user *result)
++{
++	struct group_process_info info = {
++		.pid = task_pid_vnr(task),
++		.tgid = task_tgid_vnr(task),
++		.nice = task_nice(task),
++		.policy = READ_ONCE(task->policy),
++	};
++	char name[TASK_COMM_LEN];
++
++	get_task_comm(name, task);
++	strscpy(info.name, name, sizeof(info.name));
++	return copy_to_user(result, &info, sizeof(info)) ? -EFAULT : 0;
++}
++
++SYSCALL_DEFINE1(group10_self, struct group_process_info __user *, result)
++{
++	return copy_process_info(current, result);
++}
++
++SYSCALL_DEFINE1(group10_settings, struct group_settings __user *, result)
++{
++	const struct group_settings settings = {
++		.number = GROUP_NUMBER,
++		.rr_milliseconds = GROUP_RR_MS,
++		.memory_mib = GROUP_MEMORY_MIB,
++		.buffer_bytes = GROUP_DEVICE_CAPACITY,
++		.os_name = GROUP_OS_NAME,
++	};
++
++	return copy_to_user(result, &settings, sizeof(settings)) ? -EFAULT : 0;
++}
++
++SYSCALL_DEFINE2(group10_process, pid_t, nr,
++		struct group_process_info __user *, result)
++{
++	struct task_struct *task;
++	long ret;
++
++	if (nr <= 0)
++		return -EINVAL;
++	task = find_get_task_by_vpid(nr);
++	if (!task)
++		return -ESRCH;
++	if (ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS))
++		ret = copy_process_info(task, result);
++	else
++		ret = -EPERM;
++	put_task_struct(task);
++	return ret;
++}
+diff -ruN a/kernel/Makefile b/kernel/Makefile
+--- a/kernel/Makefile	2026-12-16 23:58:16.202001532 +0500
++++ b/kernel/Makefile	2026-12-16 23:58:16.202216594 +0500
+@@ -207,3 +207,5 @@
+ 	$(call filechk,kheaders_md5sum)
+ 
+ clean-files := kheaders.md5 kheaders-srclist kheaders-objlist
++
++obj-$(CONFIG_X86_64) += group10_syscalls.o
+diff -ruN a/Makefile b/Makefile
+--- a/Makefile	2026-12-16 23:58:16.200681019 +0500
++++ b/Makefile	2026-12-16 23:58:16.200972930 +0500
+@@ -2,7 +2,7 @@
+ VERSION = 7
+ PATCHLEVEL = 3
+ SUBLEVEL = 9
+-EXTRAVERSION =
++EXTRAVERSION =-G10-fatima
+ NAME = Baby Opossum Posse
+ 
+ # *DOCUMENTATION*
+diff -ruN a/oslab-group10/devtest.c b/oslab-group10/devtest.c
+--- a/oslab-group10/devtest.c	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/devtest.c	2026-12-16 23:58:16.206236196 +0500
+@@ -0,0 +1,103 @@
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "group.h"
++#include "group_dev_ioctl.h"
++
++static void fail(const char *operation)
++{
++	perror(operation);
++	exit(EXIT_FAILURE);
++}
++
++static pid_t writer(int gate[2], int fd, char marker, size_t length)
++{
++	char payload[GROUP_DEVICE_CAPACITY];
++	char start;
++	pid_t pid = fork();
++
++	if (pid < 0)
++		fail("fork");
++	if (pid)
++		return pid;
++	close(gate[1]);
++	if (read(gate[0], &start, 1) != 1)
++		_exit(EXIT_FAILURE);
++	memset(payload, marker, length);
++	if (write(fd, payload, length) != (ssize_t)length)
++		_exit(EXIT_FAILURE);
++	_exit(EXIT_SUCCESS);
++}
++
++static void check_writer(pid_t pid)
++{
++	int status;
++
++	if (waitpid(pid, &status, 0) < 0)
++		fail("waitpid");
++	if (!WIFEXITED(status) || WEXITSTATUS(status)) {
++		fprintf(stderr, "Writer %ld failed\n", (long)pid);
++		exit(EXIT_FAILURE);
++	}
++}
++
++int main(void)
++{
++	const size_t half = GROUP_DEVICE_CAPACITY / 2;
++	char result[GROUP_DEVICE_CAPACITY];
++	__u32 count;
++	int gate[2];
++	pid_t first;
++	pid_t second;
++	int fd = open("/dev/" GROUP_DEVICE_NAME, O_RDWR | O_NONBLOCK);
++
++	if (fd < 0)
++		fail("open device");
++	if (ioctl(fd, GROUP_DEV_CLEAR) || pipe(gate))
++		fail("clear device or create gate");
++	first = writer(gate, fd, 'A', half);
++	second = writer(gate, fd, 'B', half);
++	close(gate[0]);
++	if (write(gate[1], "!!", 2) != 2)
++		fail("release writers");
++	close(gate[1]);
++	check_writer(first);
++	check_writer(second);
++
++	if (ioctl(fd, GROUP_DEV_COUNT, &count))
++		fail("query byte count");
++	if (count != sizeof(result) || write(fd, "!", 1) != -1 || errno != ENOSPC ||
++	    read(fd, result, sizeof(result)) != sizeof(result)) {
++		fprintf(stderr, "Device did not preserve the full buffer\n");
++		return EXIT_FAILURE;
++	}
++	if ((result[0] != 'A' && result[0] != 'B') || result[0] == result[half]) {
++		fprintf(stderr, "Both writer records were not present\n");
++		return EXIT_FAILURE;
++	}
++	for (size_t i = 0; i < half; i++) {
++		if (result[i] != result[0] || result[i + half] != result[half] ||
++		    result[half] != ('A' + 'B' - result[0])) {
++			fprintf(stderr, "Writer records were corrupted or interleaved\n");
++			return EXIT_FAILURE;
++		}
++	}
++	if (write(fd, "clear me", 8) != 8 || ioctl(fd, GROUP_DEV_CLEAR) ||
++	    ioctl(fd, GROUP_DEV_COUNT, &count) || count ||
++	    read(fd, result, sizeof(result)) != -1 || errno != EAGAIN) {
++		fprintf(stderr, "Clear or empty-buffer behavior failed\n");
++		return EXIT_FAILURE;
++	}
++	printf("Two writers preserved %zu bytes each (%c then %c)\n",
++	       half, result[0], result[half]);
++	puts("Capacity, count, clear, and nonblocking read checks passed");
++	close(fd);
++	return EXIT_SUCCESS;
++}
+diff -ruN a/oslab-group10/group_dev.c b/oslab-group10/group_dev.c
+--- a/oslab-group10/group_dev.c	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/group_dev.c	2026-12-16 23:58:16.206667038 +0500
+@@ -0,0 +1,165 @@
++#include <linux/atomic.h>
++#include <linux/fs.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#include "group.h"
++#include "group_dev_ioctl.h"
++
++static DEFINE_MUTEX(buffer_lock);
++static DECLARE_WAIT_QUEUE_HEAD(data_ready);
++static unsigned char data[GROUP_DEVICE_CAPACITY];
++static size_t used;
++static atomic64_t opens;
++static atomic64_t bytes_read;
++static atomic64_t bytes_written;
++static struct proc_dir_entry *stats_entry;
++
++static int group_open(struct inode *inode, struct file *file)
++{
++	int ret = nonseekable_open(inode, file);
++
++	if (!ret)
++		atomic64_inc(&opens);
++	return ret;
++}
++
++static int group_release(struct inode *inode, struct file *file)
++{
++	return 0;
++}
++
++static ssize_t group_read(struct file *file, char __user *destination,
++			  size_t count, loff_t *offset)
++{
++	size_t copied;
++	int ret;
++
++	if (!count)
++		return 0;
++	for (;;) {
++		ret = mutex_lock_interruptible(&buffer_lock);
++		if (ret)
++			return ret;
++		if (used)
++			break;
++		mutex_unlock(&buffer_lock);
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		ret = wait_event_interruptible(data_ready, READ_ONCE(used) != 0);
++		if (ret)
++			return ret;
++	}
++
++	count = min(count, used);
++	copied = count - copy_to_user(destination, data, count);
++	memmove(data, data + copied, used - copied);
++	WRITE_ONCE(used, used - copied);
++	atomic64_add(copied, &bytes_read);
++	mutex_unlock(&buffer_lock);
++	return copied ? (ssize_t)copied : -EFAULT;
++}
++
++static ssize_t group_write(struct file *file, const char __user *source,
++			   size_t count, loff_t *offset)
++{
++	size_t copied;
++	int ret;
++
++	if (!count)
++		return 0;
++	ret = mutex_lock_interruptible(&buffer_lock);
++	if (ret)
++		return ret;
++	count = min(count, sizeof(data) - used);
++	if (!count) {
++		mutex_unlock(&buffer_lock);
++		return -ENOSPC;
++	}
++	copied = count - copy_from_user(data + used, source, count);
++	WRITE_ONCE(used, used + copied);
++	atomic64_add(copied, &bytes_written);
++	mutex_unlock(&buffer_lock);
++	if (!copied)
++		return -EFAULT;
++	wake_up_interruptible(&data_ready);
++	return copied;
++}
++
++static long group_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	__u32 count;
++
++	switch (cmd) {
++	case GROUP_DEV_CLEAR:
++		mutex_lock(&buffer_lock);
++		WRITE_ONCE(used, 0);
++		mutex_unlock(&buffer_lock);
++		return 0;
++	case GROUP_DEV_COUNT:
++		mutex_lock(&buffer_lock);
++		count = used;
++		mutex_unlock(&buffer_lock);
++		return put_user(count, (__u32 __user *)arg);
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations group_fops = {
++	.owner = THIS_MODULE,
++	.open = group_open,
++	.release = group_release,
++	.read = group_read,
++	.write = group_write,
++	.unlocked_ioctl = group_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl = compat_ptr_ioctl,
++#endif
++};
++
++static struct miscdevice group_device = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = GROUP_DEVICE_NAME,
++	.fops = &group_fops,
++	.mode = 0600,
++};
++
++static int stats_show(struct seq_file *out, void *unused)
++{
++	seq_printf(out, "opens %lld\nbytes_read %lld\nbytes_written %lld\n",
++		   atomic64_read(&opens), atomic64_read(&bytes_read),
++		   atomic64_read(&bytes_written));
++	return 0;
++}
++
++static int __init group_device_init(void)
++{
++	int ret = misc_register(&group_device);
++
++	if (ret)
++		return ret;
++	stats_entry = proc_create_single(GROUP_DEVICE_NAME "_stats", 0444,
++					NULL, stats_show);
++	if (!stats_entry) {
++		misc_deregister(&group_device);
++		return -ENOMEM;
++	}
++	return 0;
++}
++
++static void __exit group_device_exit(void)
++{
++	proc_remove(stats_entry);
++	misc_deregister(&group_device);
++}
++
++module_init(group_device_init);
++module_exit(group_device_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Group 10 character device with a synchronized byte buffer");
+diff -ruN a/oslab-group10/group_dev_ioctl.h b/oslab-group10/group_dev_ioctl.h
+--- a/oslab-group10/group_dev_ioctl.h	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/group_dev_ioctl.h	2026-12-16 23:58:16.206803669 +0500
+@@ -0,0 +1,10 @@
++#ifndef GROUP_DEV_IOCTL_H
++#define GROUP_DEV_IOCTL_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define GROUP_DEV_CLEAR _IO('g', 0)
++#define GROUP_DEV_COUNT _IOR('g', 1, __u32)
++
++#endif
+diff -ruN a/oslab-group10/group.h b/oslab-group10/group.h
+--- a/oslab-group10/group.h	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/group.h	2026-12-16 23:58:16.206515762 +0500
+@@ -0,0 +1,16 @@
++#ifndef FATIMA_GROUP_H
++#define FATIMA_GROUP_H
++
++#define GROUP_NUMBER 10
++#define GROUP_NUMBER_TEXT "10"
++#define GROUP_OS_NAME "fatima"
++#define GROUP_ROLL_NUMBERS "242717, 242753, 242784"
++
++#define GROUP_RR_MS (((GROUP_NUMBER % 4) + 1) * 50)
++#define GROUP_MEMORY_MIB (64 + 8 * (GROUP_NUMBER % 5))
++#define GROUP_DEVICE_CAPACITY (((GROUP_NUMBER % 4) + 1) * 1024)
++#define GROUP_DEVICE_NAME "group" GROUP_NUMBER_TEXT
++#define GROUP_SCHED_PROC "schedinfo_g" GROUP_NUMBER_TEXT
++#define GROUP_MEMORY_PROC "memstat_g" GROUP_NUMBER_TEXT
++
++#endif
+diff -ruN a/oslab-group10/group_syscalls.h b/oslab-group10/group_syscalls.h
+--- a/oslab-group10/group_syscalls.h	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/group_syscalls.h	2026-12-16 23:58:16.206964754 +0500
+@@ -0,0 +1,22 @@
++#ifndef FATIMA_GROUP_SYSCALLS_H
++#define FATIMA_GROUP_SYSCALLS_H
++
++#include <linux/types.h>
++
++struct group_process_info {
++	__s32 pid;
++	__s32 tgid;
++	__s32 nice;
++	__u32 policy;
++	char name[16];
++};
++
++struct group_settings {
++	__u32 number;
++	__u32 rr_milliseconds;
++	__u32 memory_mib;
++	__u32 buffer_bytes;
++	char os_name[32];
++};
++
++#endif
+diff -ruN a/oslab-group10/Makefile b/oslab-group10/Makefile
+--- a/oslab-group10/Makefile	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/Makefile	2026-12-16 23:58:16.206081901 +0500
+@@ -0,0 +1,25 @@
++ifneq ($(KERNELRELEASE),)
++obj-m := schedinfo.o memstat.o group_dev.o
++else
++KDIR ?= /lib/modules/$(shell uname -r)/build
++CFLAGS ?= -O2 -g -Wall -Wextra -Werror
++TESTS := schedtest memtest devtest syscalltest
++
++.PHONY: all modules tests clean
++all: modules tests
++
++modules:
++	$(MAKE) -C "$(KDIR)" M="$(CURDIR)" modules
++
++tests: $(TESTS)
++
++$(TESTS): %: %.c group.h
++	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $<
++
++devtest: group_dev_ioctl.h
++syscalltest: group_syscalls.h syscall_numbers.h
++
++clean:
++	$(MAKE) -C "$(KDIR)" M="$(CURDIR)" clean
++	$(RM) $(TESTS)
++endif
+diff -ruN a/oslab-group10/memstat.c b/oslab-group10/memstat.c
+--- a/oslab-group10/memstat.c	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/memstat.c	2026-12-16 23:58:16.207884983 +0500
+@@ -0,0 +1,133 @@
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/pid.h>
++#include <linux/proc_fs.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/task.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++
++#include "group.h"
++
++static unsigned int threshold_mib = GROUP_MEMORY_MIB;
++module_param(threshold_mib, uint, 0644);
++MODULE_PARM_DESC(threshold_mib, "Warn above this resident memory size in MiB");
++
++static int selected_pid;
++static struct proc_dir_entry *mem_entry;
++
++static int memstat_show(struct seq_file *out, void *unused)
++{
++	int nr = READ_ONCE(selected_pid);
++	struct sysinfo info;
++	struct task_struct *task;
++	struct mm_struct *mm;
++	struct pid *pid;
++	unsigned long rss;
++	unsigned int threshold;
++
++	si_meminfo(&info);
++	seq_printf(out, "total_ram_kib %llu\nfree_ram_kib %llu\n",
++		   ((u64)info.totalram * info.mem_unit) / SZ_1K,
++		   ((u64)info.freeram * info.mem_unit) / SZ_1K);
++	if (!nr)
++		return 0;
++
++	pid = find_get_pid(nr);
++	if (!pid)
++		goto unavailable;
++	task = get_pid_task(pid, PIDTYPE_PID);
++	put_pid(pid);
++	if (!task)
++		goto unavailable;
++	mm = get_task_mm(task);
++	if (!mm) {
++		put_task_struct(task);
++		goto unavailable;
++	}
++
++	mmap_read_lock(mm);
++	rss = get_mm_rss(mm);
++	seq_printf(out, "pid %d\nvirtual_kib %llu\nresident_pages %lu\n"
++		   "resident_kib %llu\nmemory_areas %d\nminor_faults %lu\n"
++		   "major_faults %lu\n", nr,
++		   ((u64)mm->total_vm * PAGE_SIZE) / SZ_1K, rss,
++		   ((u64)rss * PAGE_SIZE) / SZ_1K, mm->map_count,
++		   READ_ONCE(task->min_flt), READ_ONCE(task->maj_flt));
++	{
++		struct vm_area_struct *vma;
++		VMA_ITERATOR(iterator, mm, 0);
++
++		seq_puts(out, "ADDRESS_RANGE PERMISSIONS\n");
++		for_each_vma(iterator, vma) {
++			vm_flags_t flags = vma->vm_flags;
++
++			seq_printf(out, "%lx-%lx %c%c%c%c\n", vma->vm_start,
++				   vma->vm_end, flags & VM_READ ? 'r' : '-',
++				   flags & VM_WRITE ? 'w' : '-',
++				   flags & VM_EXEC ? 'x' : '-',
++				   flags & VM_MAYSHARE ? 's' : 'p');
++			if (seq_has_overflowed(out))
++				break;
++		}
++	}
++	mmap_read_unlock(mm);
++	mmput(mm);
++	put_task_struct(task);
++
++	threshold = READ_ONCE(threshold_mib);
++	if ((u64)rss * PAGE_SIZE > (u64)threshold * SZ_1M)
++		pr_warn_ratelimited(GROUP_MEMORY_PROC ": PID %d exceeds %u MiB RSS (%lu pages)\n",
++				    nr, threshold, rss);
++	return 0;
++
++unavailable:
++	seq_printf(out, "pid %d unavailable\n", nr);
++	return 0;
++}
++
++static int memstat_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, memstat_show, NULL);
++}
++
++static ssize_t memstat_write(struct file *file, const char __user *input,
++			     size_t length, loff_t *offset)
++{
++	int nr;
++	int ret;
++
++	if (!length || length > 16)
++		return -EINVAL;
++	ret = kstrtoint_from_user(input, length, 10, &nr);
++	if (ret)
++		return ret;
++	if (nr < 0)
++		return -EINVAL;
++	WRITE_ONCE(selected_pid, nr);
++	return length;
++}
++
++static const struct proc_ops memstat_ops = {
++	.proc_open = memstat_open,
++	.proc_read = seq_read,
++	.proc_write = memstat_write,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init memstat_init(void)
++{
++	mem_entry = proc_create(GROUP_MEMORY_PROC, 0600, NULL, &memstat_ops);
++	return mem_entry ? 0 : -ENOMEM;
++}
++
++static void __exit memstat_exit(void)
++{
++	proc_remove(mem_entry);
++}
++
++module_init(memstat_init);
++module_exit(memstat_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("System RAM and per-process memory statistics");
+diff -ruN a/oslab-group10/memtest.c b/oslab-group10/memtest.c
+--- a/oslab-group10/memtest.c	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/memtest.c	2026-12-16 23:58:16.208055744 +0500
+@@ -0,0 +1,72 @@
++#define _GNU_SOURCE
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "group.h"
++
++#define MIB (1024UL * 1024UL)
++#define PROC_PATH "/proc/" GROUP_MEMORY_PROC
++
++static unsigned long snapshot(unsigned int mib)
++{
++	char line[256];
++	unsigned long pages = 0;
++	FILE *stats = fopen(PROC_PATH, "r");
++
++	if (!stats) {
++		perror("read " PROC_PATH);
++		exit(EXIT_FAILURE);
++	}
++	printf("Touched %u MiB\n", mib);
++	while (fgets(line, sizeof(line), stats)) {
++		if (line[0] == 'A')
++			break;
++		sscanf(line, "resident_pages %lu", &pages);
++		fputs(line, stdout);
++	}
++	putchar('\n');
++	fclose(stats);
++	return pages;
++}
++
++int main(void)
++{
++	const unsigned int step = 24;
++	const unsigned int iterations = GROUP_MEMORY_MIB / step + 1;
++	long page_size = sysconf(_SC_PAGESIZE);
++	volatile unsigned char *memory;
++	unsigned long initial;
++	unsigned long final;
++	FILE *selector = fopen(PROC_PATH, "w");
++
++	if (!selector || fprintf(selector, "%ld\n", (long)getpid()) < 0 ||
++	    fclose(selector)) {
++		perror("select process in " PROC_PATH);
++		return EXIT_FAILURE;
++	}
++	if (page_size <= 0)
++		return EXIT_FAILURE;
++	initial = snapshot(0);
++	memory = mmap(NULL, iterations * step * MIB, PROT_READ | PROT_WRITE,
++		      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (memory == MAP_FAILED) {
++		perror("mmap");
++		return EXIT_FAILURE;
++	}
++	final = initial;
++	for (unsigned int i = 0; i < iterations; i++) {
++		for (size_t offset = i * step * MIB; offset < (i + 1) * step * MIB;
++		     offset += page_size)
++			memory[offset] = 1;
++		final = snapshot((i + 1) * step);
++	}
++	munmap((void *)memory, iterations * step * MIB);
++	if (final <= initial || final * (unsigned long)page_size <= GROUP_MEMORY_MIB * MIB) {
++		fputs("Resident memory did not rise above the threshold\n", stderr);
++		return EXIT_FAILURE;
++	}
++	puts("RSS increased and exceeded the configured threshold");
++	return EXIT_SUCCESS;
++}
+diff -ruN a/oslab-group10/schedinfo.c b/oslab-group10/schedinfo.c
+--- a/oslab-group10/schedinfo.c	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/schedinfo.c	2026-12-16 23:58:16.208225402 +0500
+@@ -0,0 +1,54 @@
++#include <linux/module.h>
++#include <linux/proc_fs.h>
++#include <linux/rcupdate.h>
++#include <linux/sched/signal.h>
++#include <linux/seq_file.h>
++
++#include "group.h"
++
++static int policy = -1;
++module_param(policy, int, 0644);
++MODULE_PARM_DESC(policy, "Only show tasks using this policy (-1 for all)");
++
++static struct proc_dir_entry *sched_entry;
++
++static int schedinfo_show(struct seq_file *out, void *unused)
++{
++	struct task_struct *task;
++	int filter = READ_ONCE(policy);
++
++	seq_puts(out, "PID\tNAME\tNICE\tPOLICY\tVOLUNTARY\tINVOLUNTARY\n");
++	rcu_read_lock();
++	for_each_process(task) {
++		unsigned int task_policy = READ_ONCE(task->policy);
++		char name[TASK_COMM_LEN];
++
++		if (filter >= 0 && task_policy != filter)
++			continue;
++		get_task_comm(name, task);
++		seq_printf(out, "%d\t%s\t%d\t%u\t%lu\t%lu\n",
++			   task_pid_nr(task), name, task_nice(task), task_policy,
++			   READ_ONCE(task->nvcsw), READ_ONCE(task->nivcsw));
++		if (seq_has_overflowed(out))
++			break;
++	}
++	rcu_read_unlock();
++	return 0;
++}
++
++static int __init schedinfo_init(void)
++{
++	sched_entry = proc_create_single(GROUP_SCHED_PROC, 0444, NULL,
++					schedinfo_show);
++	return sched_entry ? 0 : -ENOMEM;
++}
++
++static void __exit schedinfo_exit(void)
++{
++	proc_remove(sched_entry);
++}
++
++module_init(schedinfo_init);
++module_exit(schedinfo_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Process scheduling statistics for the OS Lab project");
+diff -ruN a/oslab-group10/schedtest.c b/oslab-group10/schedtest.c
+--- a/oslab-group10/schedtest.c	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/schedtest.c	2026-12-16 23:58:16.208309519 +0500
+@@ -0,0 +1,153 @@
++#define _GNU_SOURCE
++#include <sched.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/resource.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++struct result {
++	long long cpu_ns;
++	long long interval_ns;
++};
++
++static void die(const char *operation)
++{
++	perror(operation);
++	exit(EXIT_FAILURE);
++}
++
++static long long to_ns(struct timespec time)
++{
++	return time.tv_sec * 1000000000LL + time.tv_nsec;
++}
++
++static long long now(clockid_t clock)
++{
++	struct timespec time;
++
++	if (clock_gettime(clock, &time))
++		die("clock_gettime");
++	return to_ns(time);
++}
++
++static pid_t worker(int cpu, int policy, int value, int gate[2], int ready[2],
++		    int report[2])
++{
++	struct sched_param parameter = { .sched_priority = value };
++	struct timespec interval;
++	struct result result = {0};
++	long long end;
++	long long started;
++	cpu_set_t cpus;
++	pid_t pid = fork();
++
++	if (pid < 0)
++		die("fork");
++	if (pid)
++		return pid;
++	close(gate[1]);
++	close(ready[0]);
++	close(report[0]);
++	CPU_ZERO(&cpus);
++	CPU_SET(cpu, &cpus);
++	if (sched_setaffinity(0, sizeof(cpus), &cpus))
++		die("sched_setaffinity");
++	if (policy == SCHED_RR) {
++		if (sched_setscheduler(0, policy, &parameter) || sched_rr_get_interval(0, &interval))
++			die("SCHED_RR requires CAP_SYS_NICE");
++		result.interval_ns = to_ns(interval);
++	} else if (setpriority(PRIO_PROCESS, 0, value)) {
++		die("setpriority");
++	}
++	if (write(ready[1], "!", 1) != 1)
++		die("signal worker ready");
++	close(ready[1]);
++	if (read(gate[0], &end, sizeof(end)) != sizeof(end))
++		die("read start time");
++	started = now(CLOCK_PROCESS_CPUTIME_ID);
++	while (now(CLOCK_MONOTONIC) < end)
++		;
++	result.cpu_ns = now(CLOCK_PROCESS_CPUTIME_ID) - started;
++	if (write(report[1], &result, sizeof(result)) != sizeof(result))
++		die("write CPU time");
++	_exit(EXIT_SUCCESS);
++}
++
++static void compare(int cpu, int policy, int left, int right)
++{
++	int values[2] = {left, right};
++	struct result results[2];
++	int report[2][2];
++	int gate[2];
++	int ready[2];
++	char marker;
++	long long deadlines[2];
++	pid_t pids[2];
++	long long total;
++
++	if (pipe(gate) || pipe(ready))
++		die("pipe");
++	for (int i = 0; i < 2; i++) {
++		if (pipe(report[i]))
++			die("pipe");
++		pids[i] = worker(cpu, policy, values[i], gate, ready, report[i]);
++		close(report[i][1]);
++	}
++	close(gate[0]);
++	close(ready[1]);
++	for (int i = 0; i < 2; i++)
++		if (read(ready[0], &marker, 1) != 1) {
++			fputs("A worker failed before the start gate\n", stderr);
++			exit(EXIT_FAILURE);
++		}
++	close(ready[0]);
++	deadlines[0] = now(CLOCK_MONOTONIC) + 2000000000LL;
++	deadlines[1] = deadlines[0];
++	if (write(gate[1], deadlines, sizeof(deadlines)) != sizeof(deadlines))
++		die("start workers");
++	close(gate[1]);
++	for (int i = 0; i < 2; i++) {
++		int status;
++
++		if (waitpid(pids[i], &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) ||
++		    read(report[i][0], &results[i], sizeof(results[i])) != sizeof(results[i])) {
++			fprintf(stderr, "Worker with setting %d failed\n", values[i]);
++			exit(EXIT_FAILURE);
++		}
++		close(report[i][0]);
++	}
++	total = results[0].cpu_ns + results[1].cpu_ns;
++	if (!total) {
++		fputs("No worker CPU time measured\n", stderr);
++		exit(EXIT_FAILURE);
++	}
++	for (int i = 0; i < 2; i++) {
++		printf("%-11s %-8s %2d  CPU %.3f s  share %5.1f%%",
++		       policy == SCHED_RR ? "SCHED_RR" : "SCHED_OTHER",
++		       policy == SCHED_RR ? "priority" : "nice", values[i],
++		       results[i].cpu_ns / 1e9, 100.0 * results[i].cpu_ns / total);
++		if (policy == SCHED_RR)
++			printf("  interval %.1f ms", results[i].interval_ns / 1e6);
++		putchar('\n');
++	}
++}
++
++int main(void)
++{
++	cpu_set_t allowed;
++	int cpu;
++
++	if (sched_getaffinity(0, sizeof(allowed), &allowed))
++		die("sched_getaffinity");
++	for (cpu = 0; cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &allowed); cpu++)
++		;
++	if (cpu == CPU_SETSIZE)
++		return EXIT_FAILURE;
++	printf("CPU %d, 2-second measurement per pair\n", cpu);
++	compare(cpu, SCHED_OTHER, 0, 10);
++	compare(cpu, SCHED_RR, 10, 10);
++	compare(cpu, SCHED_RR, 5, 15);
++	return EXIT_SUCCESS;
++}
+diff -ruN a/oslab-group10/syscall_numbers.h b/oslab-group10/syscall_numbers.h
+--- a/oslab-group10/syscall_numbers.h	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/syscall_numbers.h	2026-12-16 23:58:16.210709641 +0500
+@@ -0,0 +1,8 @@
++#ifndef FATIMA_SYSCALL_NUMBERS_H
++#define FATIMA_SYSCALL_NUMBERS_H
++
++#define GROUP_NR_SELF 473
++#define GROUP_NR_SETTINGS 474
++#define GROUP_NR_PROCESS 475
++
++#endif
+diff -ruN a/oslab-group10/syscalltest.c b/oslab-group10/syscalltest.c
+--- a/oslab-group10/syscalltest.c	1970-01-01 05:00:00.000000000 +0500
++++ b/oslab-group10/syscalltest.c	2026-12-16 23:58:16.210218765 +0500
+@@ -0,0 +1,49 @@
++#define _GNU_SOURCE
++#include <errno.h>
++#include <sched.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/resource.h>
++#include <unistd.h>
++
++#include "group.h"
++#include "group_syscalls.h"
++#include "syscall_numbers.h"
++
++int main(void)
++{
++	struct group_process_info self;
++	struct group_process_info by_pid;
++	struct group_settings group;
++	int nice_value;
++
++	if (syscall(GROUP_NR_SELF, &self) || syscall(GROUP_NR_SETTINGS, &group) ||
++	    syscall(GROUP_NR_PROCESS, getpid(), &by_pid)) {
++		perror("group system calls");
++		return EXIT_FAILURE;
++	}
++	errno = 0;
++	nice_value = getpriority(PRIO_PROCESS, 0);
++	if (errno || self.pid != getpid() || self.tgid != getpid() ||
++	    self.nice != nice_value || self.policy != (unsigned int)sched_getscheduler(0) ||
++	    memcmp(&self, &by_pid, sizeof(self)) || group.number != GROUP_NUMBER ||
++	    group.rr_milliseconds != GROUP_RR_MS || group.memory_mib != GROUP_MEMORY_MIB ||
++	    group.buffer_bytes != GROUP_DEVICE_CAPACITY || strcmp(group.os_name, GROUP_OS_NAME)) {
++		fprintf(stderr, "System calls returned unexpected values\n");
++		return EXIT_FAILURE;
++	}
++	if (syscall(GROUP_NR_SELF, NULL) != -1 || errno != EFAULT ||
++	    syscall(GROUP_NR_SETTINGS, NULL) != -1 || errno != EFAULT ||
++	    syscall(GROUP_NR_PROCESS, 0, &by_pid) != -1 || errno != EINVAL) {
++		fprintf(stderr, "Unexpected system-call error codes\n");
++		return EXIT_FAILURE;
++	}
++	printf("pid=%d tgid=%d nice=%d policy=%u name=%s\n", self.pid, self.tgid,
++	       self.nice, self.policy, self.name);
++	printf("group=%u os=%s rr_ms=%u threshold_mib=%u buffer_bytes=%u\n",
++	       group.number, group.os_name, group.rr_milliseconds, group.memory_mib,
++	       group.buffer_bytes);
++	puts("System-call value and error checks passed");
++	return EXIT_SUCCESS;
++}
